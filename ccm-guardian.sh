@@ -6,7 +6,8 @@ set -euo pipefail
 
 # ── 配置 ──────────────────────────────────────────────────
 CCM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-AGENT_CONFIG="/home/luyi/.ccm-agent.json"
+AGENT_CONFIG="$CCM_DIR/.ccm-agent.json"
+[ -f "$AGENT_CONFIG" ] || AGENT_CONFIG="$HOME/.ccm-agent.json"
 AGENT_LOG="/tmp/ccm-agent.log"
 HEARTBEAT_FILE="/tmp/ccm-agent-heartbeat.json"
 HEALTH_TIMEOUT=5
