@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { CursorExecutor, parseCursorImage, selectCursorModel } from '../src/cursorExecutor.js';
+import { CursorExecutor, canSelectCursorModel, parseCursorImage, selectCursorModel } from '../src/cursorExecutor.js';
 import { hasCursorCliSession } from '../src/cursorSessions.js';
 
 test('converts CCManager data URLs to Cursor SDK image inputs', () => {
@@ -87,6 +87,20 @@ test('rejects an effort not supported by the Cursor model', () => {
     displayName: 'Composer',
     parameters: [],
   }], 'composer-2.5', 'high'), /not supported/);
+});
+
+test('a cached model list serves a run only if it lists the model and effort', () => {
+  const models = [{
+    id: 'claude-opus-5-5',
+    displayName: 'Opus 5.5',
+    parameters: [{ id: 'effort', displayName: 'Effort', values: [{ value: 'high' }, { value: 'max' }] }],
+  }];
+  assert.equal(canSelectCursorModel(models, undefined), true);
+  assert.equal(canSelectCursorModel([], undefined), false);
+  assert.equal(canSelectCursorModel(models, 'claude-opus-5-5'), true);
+  assert.equal(canSelectCursorModel(models, 'claude-opus-5-5', 'max'), true);
+  assert.equal(canSelectCursorModel(models, 'claude-opus-5-5', 'low'), false);
+  assert.equal(canSelectCursorModel(models, 'composer-2.5'), false);
 });
 
 test('resumes an existing Cursor CLI chat with its original session ID and prompt', async () => {

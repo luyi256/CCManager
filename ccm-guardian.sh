@@ -16,6 +16,7 @@ FAILURE_THRESHOLD=3
 RESTART_COOLDOWN=600
 STATE_FILE="/tmp/ccm-guardian.state"
 LOCK_FILE="/tmp/ccm-guardian.lock"
+PM2_PIDS="${PM2_HOME:-$HOME/.pm2}/pids"
 PNPM_CJS="/usr/local/lib/nodejs/node-v22.23.1-linux-x64/lib/node_modules/pnpm/bin/pnpm.cjs"
 PATH="/usr/local/bin:$PATH"
 
@@ -36,17 +37,18 @@ pm2_cmd() {
     cd "$CCM_DIR" && $PNPM_CJS exec pm2 "$@"
 }
 
-# ── 1. 检查 agent 进程是否存在且 online ───────────────────
+# ── 1. 检查 agent 进程是否存活 ────────────────────────────
+# 读 PM2 的 pid 文件，不调用 pm2：每次调用都要从网络盘加载 pnpm/pm2，耗时 10–20 秒。
 check_agent_process() {
-    if pm2_cmd jlist 2>/dev/null | \
-       python3 -c "
-import sys, json
-apps = json.load(sys.stdin)
-app = next((a for a in apps if a['name'] == 'ccm-agent'), None)
-sys.exit(0 if app and app.get('pm2_env', {}).get('status') == 'online' else 1)
-" 2>/dev/null; then
-        return 0
-    fi
+    local pid_file pid
+    for pid_file in "$PM2_PIDS"/ccm-agent-*.pid; do
+        [ -f "$pid_file" ] || continue
+        pid=$(cat "$pid_file" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && \
+           tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q node; then
+            return 0
+        fi
+    done
     return 1
 }
 
@@ -295,7 +297,7 @@ usage() {
   help                 显示此帮助
 
 检测项目:
-  - ccm-agent PM2 进程是否 online
+  - ccm-agent 进程是否存活（PM2 pid 文件）
   - ccm-agent 日志中是否保持远程连接
   - 远程 server (server-url.txt) 是否可达
 

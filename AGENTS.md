@@ -90,6 +90,7 @@ packages/
 │   ├── taskRunner.ts         # Detached per-task runner process; survives agent restarts
 │   ├── taskRun.ts            # Run directory protocol (~/.ccm-agent/runs): events, control, delivery cursor
 │   ├── executors.ts          # Executor selection by runner/executor
+│   ├── cursorModelCache.ts   # On-disk Cursor model list; refetched after an idle hour
 │   ├── executor.ts           # spawn claude CLI (stream-json, 4-hour timeout)
 │   ├── docker.ts             # Docker container execution (mount /workspace, credential injection, HOME=/home/ccm)
 │   ├── security.ts           # Path validation (incl. symlink check), env var whitelist
@@ -180,6 +181,16 @@ Root `ecosystem.config.cjs` manages local dev machine processes:
 
 Start: `npx pm2 start ecosystem.config.cjs && npx pm2 logs`
 
+When the repo's `.ccm-agent.json` sets `runtimeDir`, `ccm-agent` starts through
+`scripts/run-local-agent.sh`, which runs the agent from a copy on local disk:
+it copies `packages/agent/dist` there on every start and redeploys
+dependencies when `pnpm-lock.yaml` or the agent's `package.json` changes. The
+cvm agent uses this because its checkout is on CephFS, where loading the
+Cursor SDK in each new task runner took 15–30 s. To ship agent changes there,
+build the agent in the checkout and `pm2 restart ccm-agent`. Changing
+`ecosystem.config.cjs` or `runtimeDir` needs
+`pm2 delete ccm-agent && pm2 start ecosystem.config.cjs && pm2 save`.
+
 Environment variables (via .env or ecosystem.config.cjs):
 - `DATA_PATH=<path-to-data-directory>`
 - `STATIC_PATH=<path-to-web-dist>`
@@ -210,6 +221,8 @@ Example: `packages/agent/agent.config.example.json`
 ```
 
 `dataPath` can be a local path or GitHub raw URL base (e.g., `https://raw.githubusercontent.com/user/CCManagerData/main`). Agent reads server address from `<dataPath>/server-url.txt`, auto re-reads on connection failure. `authToken` is entered interactively on first run and saved to config.
+
+Optional paths: `attachmentsDir` (saved file attachments, default `~/.ccm-agent/attachments/<agentId>`), `runsDir` (task run state, default `~/.ccm-agent/runs/<agentId>`), and `runtimeDir` (read by `ecosystem.config.cjs`, see PM2 Configuration). Keep `runsDir` on local disk: runners append an event per output chunk and both sides poll it every 200 ms.
 
 ## API Routes
 

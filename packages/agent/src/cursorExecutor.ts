@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import type { InteractionUpdate, ModelSelection, Run, SDKAgent, SDKImage, SDKMessage, SDKModel } from '@cursor/sdk';
 import { resumeCursorCliSession } from './cursorCliResume.js';
+import { getCursorModels } from './cursorModelCache.js';
 import { hasCursorCliSession } from './cursorSessions.js';
 import type { TaskRequest } from './types.js';
 
@@ -79,9 +80,28 @@ export function selectCursorModel(
   };
 }
 
+/** Whether `models` lists the requested model and effort, so Cursor need not be asked again. */
+export function canSelectCursorModel(
+  models: SDKModel[],
+  requested: string | undefined,
+  reasoningEffort?: string,
+): boolean {
+  if (!requested) return models.length > 0;
+  const model = models.find((candidate) => candidate.id === requested);
+  if (!model) return false;
+  if (!reasoningEffort) return true;
+  const parameter = model.parameters?.find((candidate) =>
+    candidate.id === 'effort' || candidate.id === 'reasoning'
+  );
+  return parameter?.values.some((value) => value.value === reasoningEffort) ?? false;
+}
+
 async function resolveModel(requested: string | undefined, reasoningEffort?: string): Promise<ModelSelection> {
-  const { Cursor } = await loadCursorSdk();
-  const selected = selectCursorModel(await Cursor.models.list(), requested, reasoningEffort);
+  const models = await getCursorModels(
+    async () => (await loadCursorSdk()).Cursor.models.list(),
+    (cached) => canSelectCursorModel(cached, requested, reasoningEffort),
+  );
+  const selected = selectCursorModel(models, requested, reasoningEffort);
   if (!selected) throw new Error('Cursor did not return any models for this account');
   return selected;
 }
