@@ -104,6 +104,25 @@ async function listDirectories(root: string): Promise<string[]> {
   }
 }
 
+export async function hasCursorCliSession(projectPath: string, sessionId: string, homeDir = homedir()): Promise<boolean> {
+  if (!SESSION_ID_REGEX.test(sessionId)) return false;
+  const projectPaths = await equivalentProjectPaths(projectPath);
+  for (const workspace of await listDirectories(join(homeDir, '.cursor', 'chats'))) {
+    const chat = join(workspace, sessionId);
+    try {
+      const meta = JSON.parse(await readFile(join(chat, 'meta.json'), 'utf8'));
+      if (meta.hasConversation === true && typeof meta.cwd === 'string' &&
+          await pathBelongsToProject(meta.cwd, projectPaths) &&
+          (await stat(join(chat, 'store.db'))).isFile()) {
+        return true;
+      }
+    } catch {
+      // The session may be missing from this workspace or still being written.
+    }
+  }
+  return false;
+}
+
 async function loadCursorChatMetadata(
   cursorHome: string,
   sessionIds: Set<string>,

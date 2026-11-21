@@ -1,5 +1,7 @@
 import { EventEmitter } from 'events';
 import type { InteractionUpdate, ModelSelection, Run, SDKAgent, SDKImage, SDKMessage, SDKModel } from '@cursor/sdk';
+import { resumeCursorCliSession } from './cursorCliResume.js';
+import { hasCursorCliSession } from './cursorSessions.js';
 import type { TaskRequest } from './types.js';
 
 const DEFAULT_TASK_TIMEOUT = 4 * 60 * 60 * 1000;
@@ -89,6 +91,7 @@ export class CursorExecutor extends EventEmitter {
   private sessionId: string | null = null;
   private agent: SDKAgent | null = null;
   private run: Run | null = null;
+  private cliAbort: AbortController | null = null;
   private timeoutHandle: NodeJS.Timeout | null = null;
   private cancelled = false;
   private activeToolCalls = new Set<string>();
@@ -105,8 +108,36 @@ export class CursorExecutor extends EventEmitter {
   async execute(task: TaskRequest, workingDir: string): Promise<void> {
     this.currentTaskId = task.taskId;
     this.cancelled = false;
+    this.sessionId = null;
     this.finalResult = '';
     this.activeToolCalls.clear();
+
+    const sessionId = task.continueSession ? task.sessionId : undefined;
+    if (sessionId && await hasCursorCliSession(workingDir, sessionId)) {
+      if (this.cancelled) {
+        this.currentTaskId = null;
+        return;
+      }
+      const timeout = AbortSignal.timeout(this.taskTimeout);
+      this.cliAbort = new AbortController();
+      const signal = AbortSignal.any([this.cliAbort.signal, timeout]);
+      try {
+        const model = task.model ? await resolveModel(task.model, task.reasoningEffort) : undefined;
+        await resumeCursorCliSession(this, task, sessionId, workingDir, model, signal);
+        this.sessionId = sessionId;
+        this.emit('exit', 0);
+      } catch (error) {
+        if (this.cancelled) return;
+        if (timeout.aborted) {
+          throw new Error(`Task execution timed out after ${this.taskTimeout / 1000} seconds`);
+        }
+        throw error;
+      } finally {
+        this.cliAbort = null;
+        this.currentTaskId = null;
+      }
+      return;
+    }
 
     const { Agent } = await loadCursorSdk();
     const model = await resolveModel(task.model, task.reasoningEffort);
@@ -257,6 +288,7 @@ export class CursorExecutor extends EventEmitter {
 
   cancel(): void {
     this.cancelled = true;
+    this.cliAbort?.abort();
     if (this.timeoutHandle) {
       clearTimeout(this.timeoutHandle);
       this.timeoutHandle = null;
@@ -265,7 +297,7 @@ export class CursorExecutor extends EventEmitter {
   }
 
   get isRunning(): boolean {
-    return this.run !== null;
+    return this.run !== null || this.cliAbort !== null;
   }
 
   get taskId(): number | null {
