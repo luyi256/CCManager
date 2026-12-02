@@ -350,9 +350,13 @@ describe('multi-runner session browsing', () => {
     const oldId = '01a20000-0000-7000-8000-000000000002';
     const subId = '01a20000-0000-7000-8000-000000000003';
     const missingId = '01a20000-0000-7000-8000-000000000004';
+    const sdkBatchId = '01a20000-0000-7000-8000-000000000005';
+    const execBatchId = '01a20000-0000-7000-8000-000000000006';
     const livePath = join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${liveId}.jsonl`);
     const oldPath = join(homeDir, '.codex', 'sessions', '2026', '11', '25', `rollout-${oldId}.jsonl`);
     const subPath = join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${subId}.jsonl`);
+    const sdkBatchPath = join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${sdkBatchId}.jsonl`);
+    const execBatchPath = join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${execBatchId}.jsonl`);
 
     await writeJsonl(livePath, [
       { type: 'session_meta', timestamp: new Date(now - hourMs).toISOString(), payload: { id: liveId, cwd: projectPath } },
@@ -367,9 +371,19 @@ describe('multi-runner session browsing', () => {
       { type: 'session_meta', timestamp: new Date(now - hourMs).toISOString(), payload: { id: subId, cwd: projectPath, thread_source: 'subagent' } },
       { type: 'event_msg', timestamp: new Date(now - hourMs).toISOString(), payload: { type: 'user_message', message: 'Subagent prompt' } },
     ]);
+    await writeJsonl(sdkBatchPath, [
+      { type: 'session_meta', timestamp: new Date(now - hourMs).toISOString(), payload: { id: sdkBatchId, cwd: projectPath, source: 'vscode', originator: 'codex_python_sdk' } },
+      { type: 'event_msg', timestamp: new Date(now - hourMs).toISOString(), payload: { type: 'user_message', message: 'Batch SDK prompt' } },
+    ]);
+    await writeJsonl(execBatchPath, [
+      { type: 'session_meta', timestamp: new Date(now - hourMs).toISOString(), payload: { id: execBatchId, cwd: projectPath, source: 'exec', originator: 'codex_exec' } },
+      { type: 'event_msg', timestamp: new Date(now - hourMs).toISOString(), payload: { type: 'user_message', message: 'Exec probe prompt' } },
+    ]);
     await utimes(livePath, new Date(now - hourMs), new Date(now - hourMs));
     await utimes(oldPath, new Date(now - 120 * hourMs), new Date(now - 120 * hourMs));
     await utimes(subPath, new Date(now - hourMs), new Date(now - hourMs));
+    await utimes(sdkBatchPath, new Date(now - hourMs), new Date(now - hourMs));
+    await utimes(execBatchPath, new Date(now - hourMs), new Date(now - hourMs));
 
     const db = new DatabaseSync(join(homeDir, '.codex', 'state_5.sqlite'));
     db.exec(`
@@ -384,15 +398,18 @@ describe('multi-runner session browsing', () => {
         git_branch TEXT,
         source TEXT,
         thread_source TEXT,
+        originator TEXT,
         archived INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL
       );
       INSERT INTO threads VALUES
-        ('${liveId}', '${livePath}', '${projectPath}', 'gpt-6.2-sol', 'Live SQLite title', 'Live SQLite prompt', '', 'main', 'vscode', 'user', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
-        ('${oldId}', '${oldPath}', '${projectPath}', 'gpt-6.2-sol', 'Old SQLite title', 'Old SQLite prompt', '', 'main', 'vscode', 'user', 0, ${Math.floor((now - 120 * hourMs) / 1000)}, ${now - 120 * hourMs}),
-        ('${subId}', '${subPath}', '${projectPath}', 'codex-auto-review', '', 'Subagent prompt', '', '', '{"subagent":{"other":"guardian"}}', 'subagent', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
-        ('${missingId}', '${join(homeDir, '.codex', 'sessions', 'missing.jsonl')}', '${projectPath}', 'gpt-6.2-sol', 'Missing', 'Missing prompt', '', '', 'cli', 'user', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs});
+        ('${liveId}', '${livePath}', '${projectPath}', 'gpt-6.2-sol', 'Live SQLite title', 'Live SQLite prompt', '', 'main', 'vscode', 'user', 'Codex Desktop', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
+        ('${oldId}', '${oldPath}', '${projectPath}', 'gpt-6.2-sol', 'Old SQLite title', 'Old SQLite prompt', '', 'main', 'vscode', 'user', 'Codex Desktop', 0, ${Math.floor((now - 120 * hourMs) / 1000)}, ${now - 120 * hourMs}),
+        ('${subId}', '${subPath}', '${projectPath}', 'codex-auto-review', '', 'Subagent prompt', '', '', '{"subagent":{"other":"guardian"}}', 'subagent', 'Codex Desktop', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
+        ('${missingId}', '${join(homeDir, '.codex', 'sessions', 'missing.jsonl')}', '${projectPath}', 'gpt-6.2-sol', 'Missing', 'Missing prompt', '', '', 'cli', 'user', 'codex-tui', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
+        ('${sdkBatchId}', '${sdkBatchPath}', '${projectPath}', 'gpt-6.2-astra', 'Batch SDK', 'Batch SDK prompt', '', '', 'vscode', NULL, 'codex_python_sdk', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
+        ('${execBatchId}', '${execBatchPath}', '${projectPath}', 'gpt-6.2-sol', 'Exec probe', 'Exec probe prompt', '', '', 'exec', 'user', 'codex_exec', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs});
     `);
     db.close();
 
@@ -407,5 +424,124 @@ describe('multi-runner session browsing', () => {
     const detail = await getSessionDetailWithMeta(projectPath, 'codex', liveId, undefined, { homeDir });
     assert.equal(detail?.model, 'gpt-6.2-sol');
     assert.equal(detail?.entries[0]?.content, 'Live SQLite prompt');
+  });
+
+  it('excludes batch SDK, headless exec, guardian review, and Claude SDK/sidechain sessions', async () => {
+    clearSessionMetadataCache();
+    const homeDir = await mkdtemp(join(tmpdir(), 'ccm-session-batch-filter-'));
+    const projectPath = '/workspace/batch-filter-project';
+    const projectHash = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+    const timestamp = new Date().toISOString();
+
+    // Normal interactive Codex Desktop session -> KEEP
+    const interactiveCodexId = '01a30000-0000-7000-8000-000000000001';
+    await writeJsonl(join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${interactiveCodexId}.jsonl`), [
+      {
+        type: 'session_meta',
+        timestamp,
+        payload: { id: interactiveCodexId, cwd: projectPath, source: 'vscode', originator: 'Codex Desktop', thread_source: 'user' },
+      },
+      { type: 'event_msg', timestamp, payload: { type: 'user_message', message: 'Normal interactive codex chat' } },
+    ]);
+
+    // Batch codex_python_sdk session -> EXCLUDE
+    const sdkCodexId = '01a30000-0000-7000-8000-000000000002';
+    await writeJsonl(join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${sdkCodexId}.jsonl`), [
+      {
+        type: 'session_meta',
+        timestamp,
+        payload: { id: sdkCodexId, cwd: projectPath, source: 'vscode', originator: 'codex_python_sdk' },
+      },
+      { type: 'event_msg', timestamp, payload: { type: 'user_message', message: 'Batch SDK item #1' } },
+    ]);
+
+    // Headless codex exec batch session -> EXCLUDE
+    const execCodexId = '01a30000-0000-7000-8000-000000000003';
+    await writeJsonl(join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${execCodexId}.jsonl`), [
+      {
+        type: 'session_meta',
+        timestamp,
+        payload: { id: execCodexId, cwd: projectPath, source: 'exec', originator: 'codex_exec' },
+      },
+      { type: 'event_msg', timestamp, payload: { type: 'user_message', message: 'Reply with PONG' } },
+    ]);
+
+    // Guardian review thread -> EXCLUDE
+    const guardianId = '01a30000-0000-7000-8000-000000000004';
+    await writeJsonl(join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${guardianId}.jsonl`), [
+      {
+        type: 'session_meta',
+        timestamp,
+        payload: { id: guardianId, cwd: projectPath, source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review' },
+      },
+      { type: 'event_msg', timestamp, payload: { type: 'user_message', message: 'Guardian check' } },
+    ]);
+
+    // Normal interactive Claude CLI session -> KEEP
+    const interactiveClaudeId = '11111111-2222-4333-8444-555555555551';
+    await writeJsonl(join(homeDir, '.claude', 'projects', projectHash, `${interactiveClaudeId}.jsonl`), [
+      {
+        type: 'user',
+        sessionId: interactiveClaudeId,
+        timestamp,
+        cwd: projectPath,
+        entrypoint: 'cli',
+        isSidechain: false,
+        message: { content: 'Normal interactive claude chat' },
+      },
+    ]);
+
+    // Claude Python SDK batch session -> EXCLUDE
+    const sdkPyClaudeId = '11111111-2222-4333-8444-555555555552';
+    await writeJsonl(join(homeDir, '.claude', 'projects', projectHash, `${sdkPyClaudeId}.jsonl`), [
+      {
+        type: 'user',
+        sessionId: sdkPyClaudeId,
+        timestamp,
+        cwd: projectPath,
+        entrypoint: 'sdk-py',
+        message: { content: 'Batch claude sdk-py eval' },
+      },
+    ]);
+
+    // Claude headless -p (sdk-cli) batch session -> EXCLUDE
+    const sdkCliClaudeId = '11111111-2222-4333-8444-555555555553';
+    await writeJsonl(join(homeDir, '.claude', 'projects', projectHash, `${sdkCliClaudeId}.jsonl`), [
+      {
+        type: 'user',
+        sessionId: sdkCliClaudeId,
+        timestamp,
+        cwd: projectPath,
+        entrypoint: 'sdk-cli',
+        message: { content: 'Reply OK' },
+      },
+    ]);
+
+    // Claude sidechain subagent -> EXCLUDE
+    const sidechainClaudeId = '11111111-2222-4333-8444-555555555554';
+    await writeJsonl(join(homeDir, '.claude', 'projects', projectHash, `${sidechainClaudeId}.jsonl`), [
+      {
+        type: 'user',
+        sessionId: sidechainClaudeId,
+        timestamp,
+        cwd: projectPath,
+        entrypoint: 'cli',
+        isSidechain: true,
+        message: { content: 'Sidechain task' },
+      },
+    ]);
+
+    const sessions = await listSessions(projectPath, { homeDir });
+    assert.deepEqual(
+      new Set(sessions.map((s) => s.sessionId)),
+      new Set([interactiveCodexId, interactiveClaudeId]),
+    );
+
+    const search = await searchSessions(projectPath, 'Batch', { homeDir });
+    assert.equal(search.length, 0);
+
+    // Explicit detail lookup still works if an existing task references an exec session.
+    const detail = await getSessionDetailWithMeta(projectPath, 'codex', execCodexId, undefined, { homeDir });
+    assert.equal(detail?.entries[0]?.content, 'Reply with PONG');
   });
 });

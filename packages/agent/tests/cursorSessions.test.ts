@@ -129,4 +129,40 @@ describe('Cursor history browsing', () => {
     const search24h = await searchCursorSessions(projectPath, 'needle', { homeDir, maxAgeMs: 24 * hourMs });
     assert.deepEqual(search24h.map((s) => s.sessionId), [recentId]);
   });
+
+  it('excludes Cursor subagent and @cursor/sdk batch agent-* sessions from history listing', async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), 'ccm-cursor-batch-'));
+    const projectPath = join(homeDir, 'proj');
+    await mkdir(projectPath, { recursive: true });
+    const storeName = projectPath.replace(/[^a-zA-Z0-9]/g, '-').replace(/^-+|-+$/g, '');
+
+    const normalId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const subagentId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const sdkBatchId = 'agent-12345678-1234-4123-8123-123456789abc';
+
+    for (const [id, text] of [
+      [normalId, 'Normal cursor chat'],
+      [subagentId, 'Subagent cursor task'],
+      [sdkBatchId, 'SDK batch cursor task'],
+    ] as const) {
+      await writeJsonl(
+        join(homeDir, '.cursor', 'projects', storeName, 'agent-transcripts', id, `${id}.jsonl`),
+        [{ role: 'user', message: { content: [{ type: 'text', text: `<user_query>${text}</user_query>` }] } }],
+      );
+    }
+
+    const subMeta = join(homeDir, '.cursor', 'chats', 'ws', subagentId, 'meta.json');
+    await mkdir(join(subMeta, '..'), { recursive: true });
+    await writeFile(subMeta, JSON.stringify({ cwd: projectPath, isSubagent: true }));
+
+    const sessions = await listCursorSessions(projectPath, false, { homeDir });
+    assert.deepEqual(sessions.map((s) => s.sessionId), [normalId]);
+
+    const search = await searchCursorSessions(projectPath, 'task', { homeDir });
+    assert.equal(search.length, 0);
+
+    // Explicit detail lookup still works for an adopted SDK session ID.
+    const sdkDetail = await getCursorSessionDetail(projectPath, sdkBatchId, { homeDir });
+    assert.equal(sdkDetail?.[0]?.content, 'SDK batch cursor task');
+  });
 });

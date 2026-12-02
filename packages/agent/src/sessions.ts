@@ -77,6 +77,8 @@ interface SessionFile {
   format: SessionFormat;
   runner?: Runner;
   acceptedCwds: string[];
+  /** True for CCManager's isolated Docker Claude session store. */
+  isDockerStore?: boolean;
 }
 
 interface SessionMetadata {
@@ -87,6 +89,8 @@ interface SessionMetadata {
   firstPrompt: string;
   gitBranch?: string;
   cwd?: string;
+  /** True for batch/SDK/headless `exec` or `claude -p` runs rather than interactive chats. */
+  isNonInteractive?: boolean;
 }
 
 interface CodexHeaderMeta {
@@ -94,6 +98,7 @@ interface CodexHeaderMeta {
   cwd?: string;
   gitBranch?: string;
   isSubagent: boolean;
+  isNonInteractive: boolean;
 }
 
 interface CachedFileMetadata {
@@ -266,12 +271,50 @@ async function readFirstLine(filePath: string): Promise<string | null> {
   return lines[0] ?? null;
 }
 
+function isCodexSubagentMeta(threadSource: unknown, source: unknown): boolean {
+  if (threadSource === 'subagent' || threadSource === 'guardian_review') return true;
+  if (source && typeof source === 'object' && 'subagent' in source && (source as Record<string, unknown>).subagent) {
+    return true;
+  }
+  if (typeof source === 'string' && source.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(source) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && 'subagent' in parsed && parsed.subagent) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed source JSON.
+    }
+  }
+  return false;
+}
+
+/**
+ * Exclude automated/batch Codex & tCodex sessions (Python/TS SDK runners and
+ * headless `codex exec` jobs) so only interactive conversations appear in history.
+ */
+function isCodexNonInteractiveMeta(source: unknown, originator: unknown): boolean {
+  if (typeof source === 'string' && source.trim().toLowerCase() === 'exec') return true;
+  if (typeof originator === 'string') {
+    const normalized = originator.trim().toLowerCase();
+    if (normalized === 'codex_exec' || /(?:^|[_-])sdk(?:$|[_-])/i.test(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isClaudeNonInteractiveEntrypoint(entrypoint: unknown): boolean {
+  return typeof entrypoint === 'string' && entrypoint.trim().toLowerCase().startsWith('sdk');
+}
+
 function parseCodexHeaderLine(line: string): CodexHeaderMeta | null {
   try {
     const obj = JSON.parse(line);
     if (!obj || typeof obj !== 'object' || obj.type !== 'session_meta') return null;
     const payload = obj.payload || {};
-    const isSubagent = payload.thread_source === 'subagent' || Boolean(payload.source?.subagent);
+    const isSubagent = isCodexSubagentMeta(payload.thread_source, payload.source);
+    const isNonInteractive = isCodexNonInteractiveMeta(payload.source, payload.originator);
     const sessionId = typeof payload.id === 'string' && payload.id
       ? payload.id
       : (typeof payload.session_id === 'string' ? payload.session_id : '');
@@ -280,6 +323,7 @@ function parseCodexHeaderLine(line: string): CodexHeaderMeta | null {
       cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined,
       gitBranch: typeof payload.git?.branch === 'string' ? payload.git.branch : undefined,
       isSubagent,
+      isNonInteractive,
     };
   } catch {
     return null;
@@ -315,8 +359,11 @@ function parseClaudeMetadata(records: Array<Record<string, any>>, fixedRunner?: 
   let cwd: string | undefined;
   let model: string | undefined;
   let title: string | undefined;
+  let isNonInteractive = false;
 
   for (const obj of records) {
+    if (obj.isSidechain === true) return null;
+    if (isClaudeNonInteractiveEntrypoint(obj.entrypoint)) isNonInteractive = true;
     sessionId ||= typeof obj.sessionId === 'string' ? obj.sessionId : '';
     cwd ||= typeof obj.cwd === 'string' ? obj.cwd : undefined;
     gitBranch ||= typeof obj.gitBranch === 'string' ? obj.gitBranch : undefined;
@@ -348,6 +395,7 @@ function parseClaudeMetadata(records: Array<Record<string, any>>, fixedRunner?: 
     firstPrompt: firstPrompt.slice(0, 200),
     gitBranch,
     cwd,
+    isNonInteractive,
   };
 }
 
@@ -412,13 +460,15 @@ function parseCodexMetadata(records: Array<Record<string, any>>, runner: 'codex'
   let gitBranch: string | undefined;
   let cwd: string | undefined;
   let model: string | undefined;
+  let isNonInteractive = false;
 
   for (const obj of records) {
     const payload = obj.payload || {};
     if (obj.type === 'session_meta') {
       // Subagent threads carry their parent's `session_id`; they are part of
       // the parent conversation, not standalone sessions.
-      if (payload.thread_source === 'subagent' || payload.source?.subagent) return null;
+      if (isCodexSubagentMeta(payload.thread_source, payload.source)) return null;
+      if (isCodexNonInteractiveMeta(payload.source, payload.originator)) isNonInteractive = true;
       sessionId ||= payload.id || payload.session_id || '';
       cwd ||= typeof payload.cwd === 'string' ? payload.cwd : undefined;
       gitBranch ||= typeof payload.git?.branch === 'string' ? payload.git.branch : undefined;
@@ -442,6 +492,7 @@ function parseCodexMetadata(records: Array<Record<string, any>>, runner: 'codex'
     firstPrompt: firstPrompt.slice(0, 200),
     gitBranch,
     cwd,
+    isNonInteractive,
   };
 }
 
@@ -562,18 +613,11 @@ async function findCodexSqlitePath(codexHome: string): Promise<string | null> {
 }
 
 function isSqliteSubagentRow(row: Record<string, unknown>): boolean {
-  if (row.thread_source === 'subagent') return true;
-  if (typeof row.source === 'string' && row.source.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(row.source) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && 'subagent' in parsed && parsed.subagent) {
-        return true;
-      }
-    } catch {
-      // Ignore malformed source JSON.
-    }
-  }
-  return false;
+  return isCodexSubagentMeta(row.thread_source, row.source);
+}
+
+function isSqliteNonInteractiveRow(row: Record<string, unknown>): boolean {
+  return isCodexNonInteractiveMeta(row.source, row.originator);
 }
 
 interface CodexSqliteMatch {
@@ -625,6 +669,7 @@ async function queryCodexSqliteMatches(
       columns.has('git_branch') ? 'git_branch' : 'NULL AS git_branch',
       columns.has('source') ? 'source' : 'NULL AS source',
       columns.has('thread_source') ? 'thread_source' : 'NULL AS thread_source',
+      columns.has('originator') ? 'originator' : 'NULL AS originator',
     ].join(', ');
 
     const archivedClause = columns.has('archived') ? 'archived = 0 AND ' : '';
@@ -651,7 +696,13 @@ async function queryCodexSqliteMatches(
       for (const row of rows) {
         const id = typeof row.id === 'string' ? row.id : '';
         const rolloutPath = typeof row.rollout_path === 'string' ? row.rollout_path : '';
-        if (!id || !rolloutPath || !isSafeSessionId(id) || isSqliteSubagentRow(row)) continue;
+        if (
+          !id ||
+          !rolloutPath ||
+          !isSafeSessionId(id) ||
+          isSqliteSubagentRow(row) ||
+          isSqliteNonInteractiveRow(row)
+        ) continue;
         const firstUser = typeof row.first_user_message === 'string' ? row.first_user_message.trim() : '';
         const preview = typeof row.preview === 'string' ? row.preview.trim() : '';
         const title = typeof row.title === 'string' ? row.title.trim() : '';
@@ -776,13 +827,15 @@ async function discoverNonCodexSessionFiles(
       options.dockerSessionsDir || join(homes.home, '.ccm-sessions'),
       options.projectId,
     );
-    files.push(...await collectProjectStoreFiles(
+    const dockerFiles = await collectProjectStoreFiles(
       join(dockerHome, '.claude', 'projects'),
       '/workspace',
       'claude',
       'claude',
       [projectPath, '/workspace'],
-    ));
+    );
+    for (const file of dockerFiles) file.isDockerStore = true;
+    files.push(...dockerFiles);
   }
 
   return files;
@@ -824,12 +877,15 @@ async function statAndFilterFiles(
 async function loadSessionMetadata(
   source: SessionFile,
   fileStat?: { mtimeMs: number; size: number },
+  includeNonInteractive = false,
 ): Promise<SessionMetadata | null> {
+  const allowNonInteractive = includeNonInteractive || source.isDockerStore === true;
   if (fileStat) {
     const cached = fileMetadataCache.get(source.filePath);
     if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
       const meta = cached.metadata;
       if (!meta || !isSafeSessionId(meta.sessionId)) return null;
+      if (!allowNonInteractive && meta.isNonInteractive) return null;
       return await pathBelongsToProject(meta.cwd, source.acceptedCwds) ? meta : null;
     }
   }
@@ -839,8 +895,12 @@ async function loadSessionMetadata(
   if (source.format === 'codex') {
     const header = await getCodexHeader(source.filePath);
     if (header) {
-      if (header.isSubagent || !isSafeSessionId(header.sessionId)) {
-        if (fileStat) {
+      if (
+        header.isSubagent ||
+        (!allowNonInteractive && header.isNonInteractive) ||
+        !isSafeSessionId(header.sessionId)
+      ) {
+        if (fileStat && header.isSubagent) {
           setBoundedCache(fileMetadataCache, source.filePath, {
             mtimeMs: fileStat.mtimeMs,
             size: fileStat.size,
@@ -879,6 +939,7 @@ async function loadSessionMetadata(
   if (
     !metadata ||
     !isSafeSessionId(metadata.sessionId) ||
+    (!allowNonInteractive && metadata.isNonInteractive) ||
     !await pathBelongsToProject(metadata.cwd, source.acceptedCwds)
   ) return null;
   return metadata;
@@ -1258,7 +1319,7 @@ async function findSessionFiles(
       for (let index = 0; index < candidates.length; index += concurrency) {
         const batch = candidates.slice(index, index + concurrency);
         const matches = await Promise.all(batch.map(async (source) => {
-          const metadata = await loadSessionMetadata(source);
+          const metadata = await loadSessionMetadata(source, undefined, true);
           return metadata?.runner === runner && wanted.has(metadata.sessionId)
             ? { sessionId: metadata.sessionId, source }
             : null;
@@ -1288,7 +1349,7 @@ async function findSessionFiles(
   for (let index = 0; index < candidates.length; index += concurrency) {
     const batch = candidates.slice(index, index + concurrency);
     const matches = await Promise.all(batch.map(async (source) => {
-      const metadata = await loadSessionMetadata(source);
+      const metadata = await loadSessionMetadata(source, undefined, true);
       return metadata?.runner === runner && wanted.has(metadata.sessionId)
         ? { sessionId: metadata.sessionId, source }
         : null;

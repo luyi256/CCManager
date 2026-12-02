@@ -32,6 +32,7 @@ interface CursorIdeSession {
   title?: string;
   createdAt?: number;
   updatedAt?: number;
+  isSubagent?: boolean;
 }
 
 async function settleWithin<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
@@ -130,6 +131,12 @@ export async function hasCursorCliSession(projectPath: string, sessionId: string
   return false;
 }
 
+function isCursorSdkBatchSessionId(sessionId: string): boolean {
+  // Interactive Cursor IDE and CLI conversations use bare UUIDs; programmatic
+  // `@cursor/sdk` runs create `agent-<uuid>` transcripts.
+  return /^agent-/i.test(sessionId);
+}
+
 async function loadCursorChatMetadata(
   cursorHome: string,
   sessionIds: Set<string>,
@@ -146,6 +153,7 @@ async function loadCursorChatMetadata(
           title: typeof meta.title === 'string' ? meta.title : undefined,
           createdAt: typeof meta.createdAtMs === 'number' ? meta.createdAtMs : undefined,
           updatedAt: typeof meta.updatedAtMs === 'number' ? meta.updatedAtMs : undefined,
+          isSubagent: meta.isSubagent === true,
         });
       } catch {
         // Some older transcripts have no chat metadata.
@@ -158,6 +166,7 @@ async function loadCursorChatMetadata(
 async function discoverCursorIdeSessions(
   projectPath: string,
   homeDir = homedir(),
+  includeNonInteractive = false,
 ): Promise<CursorIdeSession[]> {
   const cursorHome = join(homeDir, '.cursor');
   const projectsRoot = join(cursorHome, 'projects');
@@ -178,6 +187,7 @@ async function discoverCursorIdeSessions(
     for (const sessionDir of await listDirectories(transcriptRoot)) {
       const sessionId = basename(sessionDir);
       if (!SESSION_ID_REGEX.test(sessionId)) continue;
+      if (!includeNonInteractive && isCursorSdkBatchSessionId(sessionId)) continue;
       const transcriptPath = join(sessionDir, `${sessionId}.jsonl`);
       if (existsSync(transcriptPath)) {
         // A prefix match is a different workspace (`home-luyi` vs
@@ -199,6 +209,7 @@ async function discoverCursorIdeSessions(
   const sessions: CursorIdeSession[] = [];
   for (const transcript of transcripts) {
     const meta = metadata.get(transcript.sessionId);
+    if (meta?.isSubagent) continue;
     const cwd = meta?.cwd || transcript.inferredCwd;
     if (!cwd) continue;
     if (!await pathBelongsToProject(cwd, acceptedPaths)) continue;
@@ -467,7 +478,7 @@ export async function getCursorSessionDetail(
   options: CursorSessionQueryOptions = {},
 ): Promise<SessionTimelineEntry[] | null> {
   if (!SESSION_ID_REGEX.test(sessionId)) return null;
-  const ideSession = (await discoverCursorIdeSessions(projectPath, options.homeDir))
+  const ideSession = (await discoverCursorIdeSessions(projectPath, options.homeDir, true))
     .find((item) => item.sessionId === sessionId);
   if (ideSession) {
     try {

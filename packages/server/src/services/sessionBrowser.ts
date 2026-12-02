@@ -214,6 +214,18 @@ async function getFirstUserPrompt(filePath: string): Promise<{
     rl.on('line', (line) => {
       try {
         const obj = JSON.parse(line);
+        if (obj.isSidechain === true) {
+          resolved = true;
+          rl.close();
+          resolve(null);
+          return;
+        }
+        if (typeof obj.entrypoint === 'string' && obj.entrypoint.trim().toLowerCase().startsWith('sdk')) {
+          resolved = true;
+          rl.close();
+          resolve(null);
+          return;
+        }
         if (obj.type === 'assistant') {
           const assistantModel = obj.message?.model ?? obj.model;
           if (!model && typeof assistantModel === 'string' && assistantModel !== '<synthetic>') {
@@ -840,6 +852,19 @@ export async function searchSessions(
           const fileStat = await stat(filePath);
           if (cutoffMs !== undefined && fileStat.mtime.getTime() < cutoffMs) return null;
           const content = await readFile(filePath, 'utf-8');
+          const firstLines = content.split('\n', 20);
+          for (const line of firstLines) {
+            if (!line.trim()) continue;
+            try {
+              const obj = JSON.parse(line) as Record<string, unknown>;
+              if (obj.isSidechain === true) return null;
+              if (typeof obj.entrypoint === 'string' && obj.entrypoint.trim().toLowerCase().startsWith('sdk')) {
+                return null;
+              }
+            } catch {
+              // Ignore malformed line.
+            }
+          }
 
           const { entries } = parseSessionFile(content, '');
 
