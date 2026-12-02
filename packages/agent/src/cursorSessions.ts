@@ -1,7 +1,8 @@
-import { existsSync } from 'fs';
+import { createReadStream, existsSync } from 'fs';
 import { homedir } from 'os';
 import { basename, join } from 'path';
 import { readdir, readFile, stat } from 'fs/promises';
+import { createInterface } from 'readline';
 import type { AgentMessage, SDKAgentInfo } from '@cursor/sdk';
 import type { SessionListItem, SessionSearchResult, SessionTimelineEntry } from './sessions.js';
 import {
@@ -12,10 +13,16 @@ import {
 
 const ACTIVE_THRESHOLD_MS = 120_000;
 const SESSION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
+const CURSOR_PROMPT_CACHE_MAX_ENTRIES = 4_000;
+const MAX_CURSOR_HEAD_LINE_CHARS = 512 * 1024;
+
+const cursorPromptCache = new Map<string, { mtimeMs: number; size: number; firstPrompt: string }>();
 
 interface CursorSessionQueryOptions {
   homeDir?: string;
   includeSdk?: boolean;
+  /** Only include sessions modified within the last `maxAgeMs` milliseconds. */
+  maxAgeMs?: number;
 }
 
 interface CursorIdeSession {
@@ -240,35 +247,125 @@ function parseCursorIdeTimeline(content: string, fallbackTimestamp: number): Ses
   return entries;
 }
 
+async function readCursorFirstPrompt(filePath: string, mtimeMs: number, size: number): Promise<string> {
+  const cached = cursorPromptCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.firstPrompt;
+  }
+
+  const firstPrompt = await new Promise<string>((resolve) => {
+    const stream = createReadStream(filePath);
+    const rl = createInterface({ input: stream, crlfDelay: Infinity });
+    let settled = false;
+    let linesRead = 0;
+    const finish = (value: string) => {
+      if (settled) return;
+      settled = true;
+      rl.close();
+      stream.destroy();
+      resolve(value);
+    };
+
+    rl.on('line', (line) => {
+      linesRead++;
+      if (line.length <= MAX_CURSOR_HEAD_LINE_CHARS) {
+        try {
+          const record = JSON.parse(line) as Record<string, any>;
+          if (record.role === 'user') {
+            const blocks = Array.isArray(record.message?.content) ? record.message.content : [];
+            for (const block of blocks) {
+              if (block?.type === 'text' && typeof block.text === 'string') {
+                const text = cleanCursorUserText(block.text);
+                if (text) {
+                  finish(text);
+                  return;
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed lines.
+        }
+      }
+      if (linesRead >= 100) finish('Cursor session');
+    });
+    rl.on('close', () => finish('Cursor session'));
+    rl.on('error', () => finish('Cursor session'));
+  });
+
+  if (cursorPromptCache.has(filePath)) cursorPromptCache.delete(filePath);
+  else if (cursorPromptCache.size >= CURSOR_PROMPT_CACHE_MAX_ENTRIES) {
+    const oldest = cursorPromptCache.keys().next().value;
+    if (oldest !== undefined) cursorPromptCache.delete(oldest);
+  }
+  cursorPromptCache.set(filePath, { mtimeMs, size, firstPrompt });
+  return firstPrompt;
+}
+
 async function listCursorIdeSessions(
   projectPath: string,
   activeOnly: boolean,
   homeDir?: string,
+  maxAgeMs?: number,
 ): Promise<SessionListItem[]> {
+  const discovered = await discoverCursorIdeSessions(projectPath, homeDir);
+  if (discovered.length === 0) return [];
+
+  const now = Date.now();
+  const cutoffMs = maxAgeMs !== undefined && maxAgeMs > 0 ? now - maxAgeMs : undefined;
+  const candidates: Array<{
+    item: CursorIdeSession;
+    lastModified: number;
+    mtimeMs: number;
+    size: number;
+    isActive: boolean;
+  }> = [];
+
+  const statConcurrency = 30;
+  for (let i = 0; i < discovered.length; i += statConcurrency) {
+    const batch = discovered.slice(i, i + statConcurrency);
+    const resolved = await Promise.all(batch.map(async (item) => {
+      try {
+        const fileStat = await stat(item.transcriptPath);
+        const lastModified = item.updatedAt || fileStat.mtime.getTime();
+        const isActive = now - lastModified <= ACTIVE_THRESHOLD_MS;
+        if (activeOnly && !isActive) return null;
+        if (cutoffMs !== undefined && lastModified < cutoffMs) return null;
+        return {
+          item,
+          lastModified,
+          mtimeMs: fileStat.mtimeMs,
+          size: Number(fileStat.size),
+          isActive,
+        };
+      } catch {
+        return null;
+      }
+    }));
+    for (const entry of resolved) if (entry) candidates.push(entry);
+  }
+
   const sessions: SessionListItem[] = [];
-  for (const item of await discoverCursorIdeSessions(projectPath, homeDir)) {
-    try {
-      const fileStat = await stat(item.transcriptPath);
-      const lastModified = item.updatedAt || fileStat.mtime.getTime();
-      const isActive = Date.now() - lastModified <= ACTIVE_THRESHOLD_MS;
-      if (activeOnly && !isActive) continue;
-      const entries = parseCursorIdeTimeline(
-        await readFile(item.transcriptPath, 'utf8'),
-        item.createdAt || fileStat.birthtime.getTime() || fileStat.mtime.getTime(),
-      );
-      const firstPrompt = entries.find((entry) => entry.type === 'user_message')?.content || 'Cursor session';
-      sessions.push({
-        sessionId: item.sessionId,
-        runner: 'cursor',
-        title: item.title || titleFromPrompt(firstPrompt),
-        firstPrompt: firstPrompt.slice(0, 200),
-        lastModified: new Date(lastModified).toISOString(),
-        fileSize: Number(fileStat.size),
-        isActive,
-      });
-    } catch {
-      // Ignore a transcript that disappears while it is being read.
-    }
+  const readConcurrency = 20;
+  for (let i = 0; i < candidates.length; i += readConcurrency) {
+    const batch = candidates.slice(i, i + readConcurrency);
+    const resolved = await Promise.all(batch.map(async ({ item, lastModified, mtimeMs, size, isActive }) => {
+      try {
+        const firstPrompt = await readCursorFirstPrompt(item.transcriptPath, mtimeMs, size);
+        return {
+          sessionId: item.sessionId,
+          runner: 'cursor',
+          title: item.title || titleFromPrompt(firstPrompt),
+          firstPrompt: firstPrompt.slice(0, 200),
+          lastModified: new Date(lastModified).toISOString(),
+          fileSize: size,
+          isActive,
+        } satisfies SessionListItem;
+      } catch {
+        return null;
+      }
+    }));
+    for (const session of resolved) if (session) sessions.push(session);
   }
   return sessions;
 }
@@ -276,10 +373,13 @@ async function listCursorIdeSessions(
 async function listCursorSdkSessions(
   projectPath: string,
   activeOnly: boolean,
+  maxAgeMs?: number,
 ): Promise<SessionListItem[]> {
   const Agent = await cursorAgent();
   const sessions: SessionListItem[] = [];
   const seen = new Set<string>();
+  const now = Date.now();
+  const cutoffMs = maxAgeMs !== undefined && maxAgeMs > 0 ? now - maxAgeMs : undefined;
   for (const cwd of await equivalentProjectPaths(projectPath)) {
     let cursor: string | undefined;
     do {
@@ -288,8 +388,9 @@ async function listCursorSdkSessions(
         if (seen.has(item.agentId)) continue;
         seen.add(item.agentId);
         const isActive = item.status === 'running' ||
-          Date.now() - item.lastModified <= ACTIVE_THRESHOLD_MS;
+          now - item.lastModified <= ACTIVE_THRESHOLD_MS;
         if (activeOnly && !isActive) continue;
+        if (cutoffMs !== undefined && item.lastModified < cutoffMs) continue;
         let firstPrompt = item.summary || item.name || 'Cursor session';
         try {
           const messages = await Agent.messages.list(item.agentId, {
@@ -326,13 +427,13 @@ export async function listCursorSessions(
   options: CursorSessionQueryOptions = {},
 ): Promise<SessionListItem[]> {
   const [ideSessions, sdkSessions] = await Promise.all([
-    listCursorIdeSessions(projectPath, activeOnly, options.homeDir),
+    listCursorIdeSessions(projectPath, activeOnly, options.homeDir, options.maxAgeMs),
     // Cursor SDK sessions are also persisted under agent-transcripts, which is
     // the fast path above. Loading @cursor/sdk can synchronously block Node for
     // over 10 seconds on a cold start, exceeding the server's request timeout.
     // Keep direct SDK-store discovery as an explicit legacy fallback only.
     options.includeSdk === true
-      ? settleWithin(listCursorSdkSessions(projectPath, activeOnly), 5_000, []).catch(() => [])
+      ? settleWithin(listCursorSdkSessions(projectPath, activeOnly, options.maxAgeMs), 5_000, []).catch(() => [])
       : Promise.resolve([]),
   ]);
   const unique = new Map<string, SessionListItem>();

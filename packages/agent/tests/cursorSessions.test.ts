@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -100,5 +100,33 @@ describe('Cursor history browsing', () => {
       (await listCursorSessions(childProject, false, { homeDir })).map((session) => session.sessionId),
       [sessionId],
     );
+  });
+
+  it('filters Cursor sessions and searches by maxAgeMs', async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), 'ccm-cursor-age-'));
+    const projectPath = join(homeDir, 'proj');
+    await mkdir(projectPath, { recursive: true });
+    const storeName = projectPath.replace(/[^a-zA-Z0-9]/g, '-').replace(/^-+|-+$/g, '');
+    const now = Date.now();
+    const hourMs = 3_600_000;
+
+    const recentId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const oldId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const recentPath = join(homeDir, '.cursor', 'projects', storeName, 'agent-transcripts', recentId, `${recentId}.jsonl`);
+    const oldPath = join(homeDir, '.cursor', 'projects', storeName, 'agent-transcripts', oldId, `${oldId}.jsonl`);
+
+    await writeJsonl(recentPath, [{ role: 'user', message: { content: [{ type: 'text', text: '<user_query>Recent cursor needle</user_query>' }] } }]);
+    await writeJsonl(oldPath, [{ role: 'user', message: { content: [{ type: 'text', text: '<user_query>Old cursor needle</user_query>' }] } }]);
+    await utimes(recentPath, new Date(now - 3 * hourMs), new Date(now - 3 * hourMs));
+    await utimes(oldPath, new Date(now - 96 * hourMs), new Date(now - 96 * hourMs));
+
+    const last24h = await listCursorSessions(projectPath, false, { homeDir, maxAgeMs: 24 * hourMs });
+    assert.deepEqual(last24h.map((s) => s.sessionId), [recentId]);
+
+    const last5d = await listCursorSessions(projectPath, false, { homeDir, maxAgeMs: 120 * hourMs });
+    assert.deepEqual(last5d.map((s) => s.sessionId), [recentId, oldId]);
+
+    const search24h = await searchCursorSessions(projectPath, 'needle', { homeDir, maxAgeMs: 24 * hourMs });
+    assert.deepEqual(search24h.map((s) => s.sessionId), [recentId]);
   });
 });

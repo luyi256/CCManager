@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { SessionListItem } from './sessionBrowser.js';
 
 process.env.DATA_PATH = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-session-browser-'));
-const { mergeSessions } = await import('./sessionBrowser.js');
+const { DEFAULT_SESSION_HISTORY_HOURS, mergeSessions, parseSessionMaxAgeMs } = await import('./sessionBrowser.js');
 
 function session(runner: SessionListItem['runner'], sessionId: string, minute: number): SessionListItem {
   return {
@@ -39,4 +39,17 @@ test('only Claude-format continuation chains are merged by title', () => {
       ['claude', 'claude-b', ['claude-a', 'claude-b']],
     ],
   );
+});
+
+test('parseSessionMaxAgeMs defaults to 24h when requested and supports day presets and all', () => {
+  assert.equal(DEFAULT_SESSION_HISTORY_HOURS, 24);
+  assert.equal(parseSessionMaxAgeMs(undefined, 24), 24 * 3_600_000);
+  assert.equal(parseSessionMaxAgeMs('', 24), 24 * 3_600_000);
+  assert.equal(parseSessionMaxAgeMs('72', 24), 72 * 3_600_000);
+  assert.equal(parseSessionMaxAgeMs('120', 24), 120 * 3_600_000);
+  assert.equal(parseSessionMaxAgeMs('168', 24), 168 * 3_600_000);
+  assert.equal(parseSessionMaxAgeMs('all', 24), undefined);
+  assert.equal(parseSessionMaxAgeMs('0', 24), undefined);
+  assert.equal(parseSessionMaxAgeMs('invalid', 24), 24 * 3_600_000);
+  assert.equal(parseSessionMaxAgeMs(undefined), undefined);
 });

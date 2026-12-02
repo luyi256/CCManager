@@ -2,7 +2,19 @@ import { Router } from 'express';
 import * as storage from '../services/storage.js';
 import { agentPool } from '../services/agentPool.js';
 import { buildTaskAllowedPaths } from '../services/pathValidation.js';
-import { listSessions, listActiveSessions, getSessionDetail, getLinkedTaskIds, mergeSessions, searchSessions, cleanUserMessage, isCommandMessage, isContinuationMessage } from '../services/sessionBrowser.js';
+import {
+  DEFAULT_SESSION_HISTORY_HOURS,
+  listSessions,
+  listActiveSessions,
+  getSessionDetail,
+  getLinkedTaskIds,
+  mergeSessions,
+  parseSessionMaxAgeMs,
+  searchSessions,
+  cleanUserMessage,
+  isCommandMessage,
+  isContinuationMessage,
+} from '../services/sessionBrowser.js';
 import type { SessionListItem, SessionDetail, SessionTimelineEntry } from '../services/sessionBrowser.js';
 import type { Runner } from '../types/index.js';
 import { defaultAttachmentPrompt, isImageAttachment, replaceTaskImages, validateTaskAttachments } from '../services/taskAttachments.js';
@@ -83,13 +95,31 @@ function combineSessions(...groups: SessionListItem[][]): SessionListItem[] {
   return mergeSessions(Array.from(unique.values()));
 }
 
+function filterByMaxAge<T extends { lastModified: string }>(items: T[], maxAgeMs?: number): T[] {
+  if (maxAgeMs === undefined || maxAgeMs <= 0) return items;
+  const cutoffMs = Date.now() - maxAgeMs;
+  return items.filter((item) => {
+    const ts = new Date(item.lastModified).getTime();
+    return Number.isFinite(ts) && ts >= cutoffMs;
+  });
+}
+
+class AgentSessionError extends Error {
+  constructor(message: string, public readonly statusCode: number) {
+    super(message);
+  }
+}
+
 /**
  * Read locally available Claude sessions and combine them with the agent's
  * complete multi-runner catalog. The agent is authoritative for remote hosts
  * and for runner-specific stores such as Codex, tClaude, tCodex, and Qwen.
  */
-async function fetchSessionList(project: { id: string; projectPath: string; agentId: string }): Promise<SessionListItem[]> {
-  const local = await listSessions(project.projectPath, project.id);
+async function fetchSessionList(
+  project: { id: string; projectPath: string; agentId: string },
+  maxAgeMs?: number,
+): Promise<SessionListItem[]> {
+  const local = await listSessions(project.projectPath, project.id, { maxAgeMs });
   console.log(`[sessions] local list for ${project.id}: ${local.length} sessions`);
   const agent = agentPool.getAgent(project.agentId);
   if (!agent) {
@@ -97,17 +127,23 @@ async function fetchSessionList(project: { id: string; projectPath: string; agen
     return combineSessions(attachLinkedTasks(project.id, local));
   }
 
-  console.log(`[sessions] requesting sessions from agent ${project.agentId} for path ${project.projectPath}`);
+  console.log(`[sessions] requesting sessions from agent ${project.agentId} for path ${project.projectPath}${maxAgeMs ? ` (maxAgeMs=${maxAgeMs})` : ' (all)'}`);
   let result: { ok: boolean; sessions?: SessionListItem[]; error?: string };
   try {
-    result = await agentPool.requestSessions(project.agentId, project.projectPath, project.id) as typeof result;
+    result = await agentPool.requestSessions(project.agentId, project.projectPath, project.id, maxAgeMs) as typeof result;
   } catch (err) {
     console.error(`[sessions] agent request failed:`, err);
-    return combineSessions(attachLinkedTasks(project.id, local));
+    if (local.length > 0) return combineSessions(attachLinkedTasks(project.id, local));
+    const message = err instanceof Error ? err.message : 'Agent request failed';
+    const statusCode = /timeout/i.test(message) ? 504 : 502;
+    throw new AgentSessionError(message, statusCode);
   }
   console.log(`[sessions] agent response: ok=${result.ok}, sessions=${result.sessions?.length ?? 'undefined'}, error=${result.error}`);
-  if (!result.ok || !result.sessions) return combineSessions(attachLinkedTasks(project.id, local));
-  result.sessions = normalizeAgentSessions(result.sessions);
+  if (!result.ok || !result.sessions) {
+    if (local.length > 0) return combineSessions(attachLinkedTasks(project.id, local));
+    throw new AgentSessionError(result.error || 'Agent failed to list sessions', 502);
+  }
+  result.sessions = filterByMaxAge(normalizeAgentSessions(result.sessions), maxAgeMs);
 
   // Clean agent-returned data (safety net for older agent versions)
   cleanSessionList(result.sessions);
@@ -198,7 +234,7 @@ async function fetchActiveSessionList(project: { id: string; projectPath: string
   }
 }
 
-// Search sessions by user message content
+// Search sessions by user message content (optional ?sinceHours=24|72|120|168|720|all)
 router.get('/projects/:projectId/sessions/search', async (req, res) => {
   try {
     const project = await storage.getProject(req.params.projectId);
@@ -211,8 +247,10 @@ router.get('/projects/:projectId/sessions/search', async (req, res) => {
       return res.json([]);
     }
 
+    const maxAgeMs = parseSessionMaxAgeMs(req.query.sinceHours);
+
     // Search local Claude sessions, then combine with the agent's multi-runner search.
-    const localResults = await searchSessions(project.projectPath, project.id, query);
+    const localResults = await searchSessions(project.projectPath, project.id, query, { maxAgeMs });
     const agentConn = agentPool.getAgent(project.agentId);
     if (agentConn) {
       const linked = getLinkedTaskIds(project.id);
@@ -223,6 +261,7 @@ router.get('/projects/:projectId/sessions/search', async (req, res) => {
           project.projectPath,
           query,
           project.id,
+          maxAgeMs,
         ) as {
           ok: boolean;
           results?: Array<SessionListItem & {
@@ -233,8 +272,10 @@ router.get('/projects/:projectId/sessions/search', async (req, res) => {
           }>;
         };
         if (searchResult.ok && searchResult.results) {
-          const remote = searchResult.results
-            .map((result) => ({ ...result, runner: parseRunner(result.runner) ?? 'claude' }));
+          const remote = filterByMaxAge(
+            searchResult.results.map((result) => ({ ...result, runner: parseRunner(result.runner) ?? 'claude' })),
+            maxAgeMs,
+          );
           for (const result of remote) {
             result.linkedTaskId = linked.get(`${result.runner}:${result.sessionId}`)
               ?? linked.get(result.sessionId)
@@ -247,6 +288,10 @@ router.get('/projects/:projectId/sessions/search', async (req, res) => {
         }
       } catch (err) {
         console.error('[sessions] agent search failed:', err);
+        if (localResults.length === 0) {
+          const message = err instanceof Error ? err.message : 'Agent search failed';
+          return res.status(/timeout/i.test(message) ? 504 : 502).json({ message });
+        }
       }
     }
 
@@ -273,7 +318,7 @@ router.get('/projects/:projectId/sessions/active', async (req, res) => {
   }
 });
 
-// List all CLI sessions for a project
+// List CLI sessions for a project (defaults to past 24h; pass ?sinceHours=72|120|168|720|all)
 router.get('/projects/:projectId/sessions', async (req, res) => {
   try {
     const project = await storage.getProject(req.params.projectId);
@@ -281,9 +326,13 @@ router.get('/projects/:projectId/sessions', async (req, res) => {
       return res.status(404).json({ message: 'Project not found' });
     }
 
-    const sessions = await fetchSessionList(project);
+    const maxAgeMs = parseSessionMaxAgeMs(req.query.sinceHours, DEFAULT_SESSION_HISTORY_HOURS);
+    const sessions = await fetchSessionList(project, maxAgeMs);
     res.json(sessions);
   } catch (error) {
+    if (error instanceof AgentSessionError) {
+      return res.status(error.statusCode).json({ message: error.message });
+    }
     console.error('Failed to list sessions:', error);
     res.status(500).json({ message: 'Failed to list sessions' });
   }

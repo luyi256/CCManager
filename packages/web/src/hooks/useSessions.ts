@@ -1,13 +1,19 @@
 import { useQuery } from '@tanstack/react-query';
 import * as api from '../services/api';
+import type { SessionHistoryRange } from '../services/api';
 import type { Runner } from '../types';
 
-export function useSessions(projectId: string, enabled = true) {
+export function useSessions(
+  projectId: string,
+  sinceHours: SessionHistoryRange = 24,
+  enabled = true,
+) {
   return useQuery({
-    queryKey: ['sessions', projectId],
-    queryFn: () => api.getSessions(projectId),
+    queryKey: ['sessions', projectId, sinceHours],
+    queryFn: () => api.getSessions(projectId, sinceHours),
     enabled: !!projectId && enabled,
     staleTime: 30_000,
+    retry: false,
   });
 }
 
@@ -22,12 +28,17 @@ export function useActiveSessions(projectId: string) {
   });
 }
 
-export function useSessionSearch(projectId: string, query: string) {
+export function useSessionSearch(
+  projectId: string,
+  query: string,
+  sinceHours: SessionHistoryRange = 24,
+) {
   return useQuery({
-    queryKey: ['sessionSearch', projectId, query],
-    queryFn: () => api.searchSessions(projectId, query),
+    queryKey: ['sessionSearch', projectId, query, sinceHours],
+    queryFn: () => api.searchSessions(projectId, query, sinceHours),
     enabled: !!projectId && query.trim().length >= 2,
     staleTime: 30_000,
+    retry: false,
   });
 }
 

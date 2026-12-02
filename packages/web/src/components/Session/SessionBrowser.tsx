@@ -8,7 +8,6 @@ import {
   Clock,
   ArrowDown,
   ExternalLink,
-  ChevronDown,
   Loader2,
   Copy,
   Check,
@@ -16,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useSessions, useActiveSessions, useSessionDetail, useSessionSearch } from '../../hooks/useSessions';
 import { adoptSession } from '../../services/api';
-import type { SessionSearchMatch } from '../../services/api';
+import type { SessionHistoryRange, SessionSearchMatch } from '../../services/api';
 import { groupTimeline, TimelineView } from '../Task/TimelineRenderer';
 import type { TimelineItem } from '../Task/TimelineRenderer';
 import type { Runner, Task } from '../../types';
@@ -106,6 +105,19 @@ interface SessionBrowserProps {
   onTaskCreated?: (task: Task) => void;
 }
 
+const HISTORY_RANGE_OPTIONS: Array<{ value: SessionHistoryRange; label: string }> = [
+  { value: 24, label: '24h' },
+  { value: 72, label: '3天' },
+  { value: 120, label: '5天' },
+  { value: 168, label: '7天' },
+  { value: 720, label: '30天' },
+  { value: 'all', label: '全部' },
+];
+
+function historyRangeLabel(range: SessionHistoryRange): string {
+  return HISTORY_RANGE_OPTIONS.find((opt) => opt.value === range)?.label ?? `${range}h`;
+}
+
 export default function SessionBrowser({ projectId, initialSession, onClose, onNavigateToTask, onTaskCreated }: SessionBrowserProps) {
   const [selectedSession, setSelectedSession] = useState<{
     id: string;
@@ -120,6 +132,7 @@ export default function SessionBrowser({ projectId, initialSession, onClose, onN
     relatedIds: initialSession.relatedIds,
   } : null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [historyRange, setHistoryRange] = useState<SessionHistoryRange>(24);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
 
@@ -178,6 +191,8 @@ export default function SessionBrowser({ projectId, initialSession, onClose, onN
             projectId={projectId}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
+            historyRange={historyRange}
+            onHistoryRangeChange={setHistoryRange}
             onSelectSession={(id, runner, model, relatedIds, scrollToEntryId) =>
               setSelectedSession({ id, runner, model, relatedIds, scrollToEntryId })
             }
@@ -193,10 +208,22 @@ export default function SessionBrowser({ projectId, initialSession, onClose, onN
 
 // --- Session List View ---
 
-function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSession, onClose, closeButtonRef, onNavigateToTask }: {
+function SessionListView({
+  projectId,
+  searchQuery,
+  onSearchChange,
+  historyRange,
+  onHistoryRangeChange,
+  onSelectSession,
+  onClose,
+  closeButtonRef,
+  onNavigateToTask,
+}: {
   projectId: string;
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  historyRange: SessionHistoryRange;
+  onHistoryRangeChange: (range: SessionHistoryRange) => void;
   onSelectSession: (
     id: string,
     runner: Runner,
@@ -208,33 +235,31 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
   closeButtonRef: RefObject<HTMLButtonElement>;
   onNavigateToTask?: (taskId: number) => void;
 }) {
-  const [showAll, setShowAll] = useState(false);
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const {
     data: activeSessions,
-    isLoading: activeLoading,
-    isError: activeError,
     refetch: refetchActive,
   } = useActiveSessions(projectId);
   const {
-    data: allSessions,
-    isLoading: allLoading,
-    isError: allError,
-    refetch: refetchAll,
-  } = useSessions(projectId, showAll);
+    data: sessions,
+    isLoading: sessionsLoading,
+    isFetching: sessionsFetching,
+    isError: sessionsError,
+    refetch: refetchSessions,
+  } = useSessions(projectId, historyRange, true);
   const {
     data: searchResults,
     isLoading: searchLoading,
     isError: searchError,
     refetch: refetchSearch,
-  } = useSessionSearch(projectId, debouncedQuery);
+  } = useSessionSearch(projectId, debouncedQuery, historyRange);
   const { isConnected } = useWebSocket();
 
   useEffect(() => {
     if (!isConnected) return;
     refetchActive();
-    if (showAll) refetchAll();
-  }, [isConnected, showAll, refetchActive, refetchAll]);
+    refetchSessions();
+  }, [isConnected, refetchActive, refetchSessions]);
 
   // Debounce search query
   useEffect(() => {
@@ -242,8 +267,8 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  const activeCount = activeSessions?.length ?? 0;
   const isSearching = debouncedQuery.trim().length >= 2;
+  const rangeLabel = historyRangeLabel(historyRange);
 
   // Flatten search results: one entry per matched message
   const flatResults = useMemo<FlatSearchResult[]>(() => {
@@ -285,50 +310,86 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
     return flat;
   }, [searchResults]);
 
-  // Determine which sessions to display (non-search mode)
+  // Merge active status indicators into loaded sessions
   const displaySessions = useMemo(() => {
-    if (showAll && allSessions) {
-      const activeIds = new Set(activeSessions?.map(s => `${s.runner}:${s.sessionId}`) ?? []);
-      return allSessions.map(s => ({
-        ...s,
-        isActive: activeIds.has(`${s.runner}:${s.sessionId}`) || s.isActive,
-      }));
-    }
-    return activeSessions ?? [];
-  }, [showAll, allSessions, activeSessions]);
+    if (!sessions) return [];
+    const activeIds = new Set(activeSessions?.map(s => `${s.runner}:${s.sessionId}`) ?? []);
+    return sessions.map(s => ({
+      ...s,
+      isActive: activeIds.has(`${s.runner}:${s.sessionId}`) || s.isActive,
+    }));
+  }, [sessions, activeSessions]);
 
-  const filtered = useMemo(() => {
-    if (!displaySessions.length) return [];
-    if (isSearching) return displaySessions; // search mode uses server results
-    return displaySessions;
-  }, [displaySessions, isSearching]);
+  const activeCount = useMemo(
+    () => displaySessions.filter((s) => s.isActive).length || (activeSessions?.length ?? 0),
+    [displaySessions, activeSessions],
+  );
 
-  const isLoading = showAll ? allLoading : activeLoading;
+  const nextExpandRange: SessionHistoryRange | null = historyRange === 24
+    ? 72
+    : historyRange === 72
+      ? 168
+      : historyRange === 120
+        ? 168
+        : historyRange === 168
+          ? 720
+          : historyRange === 720
+            ? 'all'
+            : null;
 
   return (
     <>
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-dark-700">
-        <h2 className="text-lg font-semibold text-dark-100">CLI Sessions</h2>
+        <div className="flex items-center gap-2">
+          <h2 className="text-lg font-semibold text-dark-100">CLI Sessions</h2>
+          {!isSearching && sessionsFetching && !sessionsLoading && (
+            <Loader2 size={14} className="text-dark-400 animate-spin" />
+          )}
+        </div>
         <button ref={closeButtonRef} onClick={onClose} className="p-1 text-dark-400 hover:text-dark-100" aria-label="Close CLI sessions">
           <X size={20} />
         </button>
       </div>
 
-      {/* Search - always visible */}
-      <div className="px-4 py-2 border-b border-dark-700">
+      {/* Search + History Range Selector */}
+      <div className="px-4 py-2.5 border-b border-dark-700 space-y-2">
         <div className="relative">
           <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-dark-500" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search all messages..."
+            placeholder={historyRange === 'all' ? 'Search all messages...' : `Search messages (${rangeLabel})...`}
             className="w-full pl-9 pr-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-dark-200 text-sm placeholder-dark-500 focus:outline-none focus:border-primary-500"
           />
           {searchLoading && isSearching && (
             <Loader2 size={16} className="absolute right-3 top-1/2 -translate-y-1/2 text-dark-500 animate-spin" />
           )}
+        </div>
+        <div className="flex items-center gap-1.5 flex-wrap" role="group" aria-label="History time range">
+          <span className="inline-flex items-center gap-1 text-xs text-dark-500 mr-0.5">
+            <Clock size={12} />
+            范围
+          </span>
+          {HISTORY_RANGE_OPTIONS.map((option) => {
+            const selected = historyRange === option.value;
+            return (
+              <button
+                key={String(option.value)}
+                type="button"
+                onClick={() => onHistoryRangeChange(option.value)}
+                aria-pressed={selected}
+                className={`px-2 py-0.5 rounded text-xs font-medium border transition-colors ${
+                  selected
+                    ? 'bg-primary-500/20 text-primary-300 border-primary-500/40'
+                    : 'bg-dark-800 text-dark-400 border-dark-700 hover:text-dark-200 hover:border-dark-600'
+                }`}
+              >
+                {option.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -351,8 +412,30 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
               <button onClick={() => refetchSearch()} className="btn btn-secondary text-sm">Try again</button>
             </div>
           ) : flatResults.length === 0 ? (
-            <div className="p-8 text-center text-dark-500">
-              No messages match "{debouncedQuery}"
+            <div className="p-8 text-center space-y-3">
+              <p className="text-dark-500 text-sm">
+                No messages match "{debouncedQuery}"{historyRange === 'all' ? '' : ` in ${rangeLabel}`}
+              </p>
+              {historyRange !== 'all' && (
+                <div className="flex items-center justify-center gap-2">
+                  {nextExpandRange && nextExpandRange !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => onHistoryRangeChange(nextExpandRange)}
+                      className="btn btn-secondary text-xs"
+                    >
+                      扩大到 {historyRangeLabel(nextExpandRange)}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onHistoryRangeChange('all')}
+                    className="btn btn-secondary text-xs"
+                  >
+                    搜索全部历史
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-2 space-y-1">
@@ -375,7 +458,7 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
           )
         ) : (
           // Normal browse mode
-          isLoading ? (
+          sessionsLoading ? (
             <div className="p-4 space-y-3">
               {[1, 2, 3].map(i => (
                 <div key={i} className="animate-pulse bg-dark-800 rounded-lg p-4 space-y-2">
@@ -384,36 +467,54 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
                 </div>
               ))}
             </div>
-          ) : (showAll ? allError : activeError) ? (
+          ) : sessionsError ? (
             <div className="p-8 text-center">
               <p className="text-red-400 text-sm mb-3">Could not load sessions</p>
               <button
-                onClick={() => showAll ? refetchAll() : refetchActive()}
+                onClick={() => refetchSessions()}
                 className="btn btn-secondary text-sm"
               >
                 Try again
               </button>
             </div>
-          ) : !showAll && activeCount === 0 ? (
-            <div className="p-6">
-              <div className="text-center text-dark-500 py-4">
-                No active sessions
-              </div>
-              <button
-                onClick={() => setShowAll(true)}
-                className="w-full mt-2 py-2.5 px-4 rounded-lg border border-dark-700 text-dark-400 hover:text-dark-200 hover:border-dark-600 transition-colors text-sm flex items-center justify-center gap-2"
-              >
-                <ChevronDown size={16} />
-                Show all sessions
-              </button>
-            </div>
-          ) : filtered.length === 0 ? (
-            <div className="p-8 text-center text-dark-500">
-              No sessions found
+          ) : displaySessions.length === 0 ? (
+            <div className="p-8 text-center space-y-3">
+              <p className="text-dark-500 text-sm">
+                {historyRange === 'all' ? 'No sessions found' : `过去 ${rangeLabel} 内没有历史 session`}
+              </p>
+              {historyRange !== 'all' && (
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  {nextExpandRange && nextExpandRange !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => onHistoryRangeChange(nextExpandRange)}
+                      className="btn btn-secondary text-xs"
+                    >
+                      加载过去 {historyRangeLabel(nextExpandRange)}
+                    </button>
+                  )}
+                  {historyRange !== 168 && nextExpandRange !== 168 && (
+                    <button
+                      type="button"
+                      onClick={() => onHistoryRangeChange(168)}
+                      className="btn btn-secondary text-xs"
+                    >
+                      加载过去 7天
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onHistoryRangeChange('all')}
+                    className="btn btn-secondary text-xs"
+                  >
+                    加载全部
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-2 space-y-1">
-              {filtered.map(session => (
+              {displaySessions.map(session => (
                 <button
                   key={`${session.runner}:${session.sessionId}`}
                   onClick={() => onSelectSession(
@@ -471,17 +572,6 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
                   </div>
                 </button>
               ))}
-
-              {/* Show All button when viewing active only */}
-              {!showAll && (
-                <button
-                  onClick={() => setShowAll(true)}
-                  className="w-full mt-2 py-2.5 px-4 rounded-lg border border-dark-700 text-dark-400 hover:text-dark-200 hover:border-dark-600 transition-colors text-sm flex items-center justify-center gap-2"
-                >
-                  <ChevronDown size={16} />
-                  Show all sessions
-                </button>
-              )}
             </div>
           )
         )}
@@ -491,19 +581,15 @@ function SessionListView({ projectId, searchQuery, onSearchChange, onSelectSessi
       <div className="px-4 py-2 border-t border-dark-700 text-xs text-dark-500 flex items-center justify-between">
         <span>
           {isSearching
-            ? `${flatResults.length} match${flatResults.length !== 1 ? 'es' : ''} in ${searchResults?.length ?? 0} session${(searchResults?.length ?? 0) !== 1 ? 's' : ''}`
-            : showAll
-              ? `${filtered.length} / ${allSessions?.length ?? 0} sessions`
-              : `${activeCount} active`
+            ? `${flatResults.length} match${flatResults.length !== 1 ? 'es' : ''} in ${searchResults?.length ?? 0} session${(searchResults?.length ?? 0) !== 1 ? 's' : ''} · ${rangeLabel}`
+            : `${displaySessions.length} session${displaySessions.length !== 1 ? 's' : ''} · ${rangeLabel}`
           }
         </span>
-        {!isSearching && showAll && (
-          <button
-            onClick={() => setShowAll(false)}
-            className="text-primary-400 hover:text-primary-300"
-          >
-            Show active only
-          </button>
+        {activeCount > 0 && (
+          <span className="inline-flex items-center gap-1.5 text-green-400">
+            <span className="inline-flex rounded-full h-2 w-2 bg-green-500" />
+            {activeCount} active
+          </span>
         )}
       </div>
     </>

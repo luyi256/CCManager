@@ -304,12 +304,17 @@ class AgentPool {
    * falls back to server-local sessions only, dropping every agent-side
    * runner, so allow for large stores on a busy agent.
    */
-  requestSessions(agentId: string, projectPath: string, projectId?: string): Promise<unknown> {
+  requestSessions(
+    agentId: string,
+    projectPath: string,
+    projectId?: string,
+    maxAgeMs?: number,
+  ): Promise<unknown> {
     const agent = this.agents.get(agentId);
     if (!agent) return Promise.reject(new Error('Agent not connected'));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Agent timeout')), SESSION_LIST_TIMEOUT_MS);
-      agent.socket.emit('sessions:list', { projectPath, projectId }, (result: unknown) => {
+      agent.socket.emit('sessions:list', { projectPath, projectId, maxAgeMs }, (result: unknown) => {
         clearTimeout(timer);
         resolve(result);
       });
@@ -329,13 +334,19 @@ class AgentPool {
     });
   }
 
-  /** Ask agent to search sessions (20s timeout for scanning all files). */
-  requestSessionSearch(agentId: string, projectPath: string, query: string, projectId?: string): Promise<unknown> {
+  /** Ask agent to search sessions (20s timeout for scanning matching files). */
+  requestSessionSearch(
+    agentId: string,
+    projectPath: string,
+    query: string,
+    projectId?: string,
+    maxAgeMs?: number,
+  ): Promise<unknown> {
     const agent = this.agents.get(agentId);
     if (!agent) return Promise.reject(new Error('Agent not connected'));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Agent timeout')), 20000);
-      agent.socket.emit('sessions:search', { projectPath, query, projectId }, (result: unknown) => {
+      agent.socket.emit('sessions:search', { projectPath, query, projectId, maxAgeMs }, (result: unknown) => {
         clearTimeout(timer);
         resolve(result);
       });

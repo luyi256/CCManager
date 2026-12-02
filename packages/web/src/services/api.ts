@@ -436,12 +436,23 @@ export interface SessionSearchResult {
   matchedEntryId: string;
 }
 
-export async function getSessions(projectId: string): Promise<SessionListItem[]> {
-  return request(`/projects/${projectId}/sessions`);
+export type SessionHistoryRange = number | 'all';
+
+export async function getSessions(
+  projectId: string,
+  sinceHours: SessionHistoryRange = 24,
+): Promise<SessionListItem[]> {
+  const params = new URLSearchParams({ sinceHours: String(sinceHours) });
+  return request(`/projects/${projectId}/sessions?${params.toString()}`, undefined, 0);
 }
 
-export async function searchSessions(projectId: string, query: string): Promise<SessionSearchResult[]> {
-  return request(`/projects/${projectId}/sessions/search?q=${encodeURIComponent(query)}`);
+export async function searchSessions(
+  projectId: string,
+  query: string,
+  sinceHours: SessionHistoryRange = 24,
+): Promise<SessionSearchResult[]> {
+  const params = new URLSearchParams({ q: query, sinceHours: String(sinceHours) });
+  return request(`/projects/${projectId}/sessions/search?${params.toString()}`, undefined, 0);
 }
 
 export async function getActiveSessions(projectId: string): Promise<SessionListItem[]> {

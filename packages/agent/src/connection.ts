@@ -9,7 +9,7 @@ import { WorktreeManager } from './worktree.js';
 import { parseClaudeGrokSettings } from './runnerModels.js';
 import { TaskRun, defaultAttachmentsRoot, defaultRunsRoot, type RunRecord } from './taskRun.js';
 import type { AgentConfig, TaskRequest, AgentInfo } from './types.js';
-import { listSessions, listActiveSessions, getSessionDetail, searchSessions } from './sessions.js';
+import { listSessions, listActiveSessions, getSessionDetailWithMeta, searchSessions } from './sessions.js';
 import { getCursorSessionDetail, listCursorSessions, searchCursorSessions } from './cursorSessions.js';
 import {
   FileAccessError,
@@ -376,15 +376,19 @@ export class AgentConnection {
     });
 
     // Session browsing — server requests session data via callback
-    socket.on('sessions:list', async (data: { projectPath: string; projectId?: string }, callback: (result: unknown) => void) => {
+    socket.on('sessions:list', async (data: { projectPath: string; projectId?: string; maxAgeMs?: number }, callback: (result: unknown) => void) => {
       try {
-        console.log(`[sessions] list requested for projectPath: ${data.projectPath}`);
+        const maxAgeMs = typeof data.maxAgeMs === 'number' && Number.isFinite(data.maxAgeMs) && data.maxAgeMs > 0
+          ? data.maxAgeMs
+          : undefined;
+        console.log(`[sessions] list requested for projectPath: ${data.projectPath}${maxAgeMs ? ` (maxAgeMs=${maxAgeMs})` : ' (all)'}`);
         const [fileSessions, cursorSessions] = await Promise.all([
           listSessions(data.projectPath, {
             projectId: data.projectId,
             dockerSessionsDir: this.config.dockerConfig?.sessionsDir,
+            maxAgeMs,
           }),
-          listCursorSessions(data.projectPath).catch(() => []),
+          listCursorSessions(data.projectPath, false, { maxAgeMs }).catch(() => []),
         ]);
         const sessions = [...fileSessions, ...cursorSessions];
         console.log(`[sessions] list result: ${sessions.length} sessions found`);
@@ -433,42 +437,40 @@ export class AgentConnection {
       };
       try {
         const runner = data.runner ?? 'claude';
-        const sessions = data.runner === 'cursor'
-          ? await listCursorSessions(data.projectPath)
-          : await listSessions(data.projectPath, {
-              projectId: data.projectId,
-              dockerSessionsDir: this.config.dockerConfig?.sessionsDir,
-            });
-        const session = sessions.find((item) =>
-          item.runner === runner && item.sessionId === data.sessionId
+        if (runner === 'cursor') {
+          const entries = await getCursorSessionDetail(data.projectPath, data.sessionId);
+          callback({ ok: true, entries, model: undefined });
+          return;
+        }
+        const detail = await getSessionDetailWithMeta(
+          data.projectPath,
+          runner,
+          data.sessionId,
+          data.relatedSessionIds,
+          {
+            projectId: data.projectId,
+            dockerSessionsDir: this.config.dockerConfig?.sessionsDir,
+          },
         );
-        const entries = runner === 'cursor'
-          ? await getCursorSessionDetail(data.projectPath, data.sessionId)
-          : await getSessionDetail(
-              data.projectPath,
-              runner,
-              data.sessionId,
-              data.relatedSessionIds,
-              {
-                projectId: data.projectId,
-                dockerSessionsDir: this.config.dockerConfig?.sessionsDir,
-              },
-            );
-        callback({ ok: true, entries, model: session?.model });
+        callback({ ok: true, entries: detail?.entries ?? null, model: detail?.model });
       } catch (error) {
         callback({ ok: false, error: error instanceof Error ? error.message : String(error) });
       }
     });
 
-    socket.on('sessions:search', async (data: { projectPath: string; projectId?: string; query: string }, callback: (result: unknown) => void) => {
+    socket.on('sessions:search', async (data: { projectPath: string; projectId?: string; query: string; maxAgeMs?: number }, callback: (result: unknown) => void) => {
       try {
-        console.log(`[sessions] search requested for projectPath: ${data.projectPath}, query: "${data.query}"`);
+        const maxAgeMs = typeof data.maxAgeMs === 'number' && Number.isFinite(data.maxAgeMs) && data.maxAgeMs > 0
+          ? data.maxAgeMs
+          : undefined;
+        console.log(`[sessions] search requested for projectPath: ${data.projectPath}, query: "${data.query}"${maxAgeMs ? ` (maxAgeMs=${maxAgeMs})` : ' (all)'}`);
         const [fileResults, cursorResults] = await Promise.all([
           searchSessions(data.projectPath, data.query, {
             projectId: data.projectId,
             dockerSessionsDir: this.config.dockerConfig?.sessionsDir,
+            maxAgeMs,
           }),
-          searchCursorSessions(data.projectPath, data.query).catch(() => []),
+          searchCursorSessions(data.projectPath, data.query, { maxAgeMs }).catch(() => []),
         ]);
         const results = [...fileResults, ...cursorResults]
           .sort((a, b) => new Date(b.lastModified).getTime() - new Date(a.lastModified).getTime());

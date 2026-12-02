@@ -428,9 +428,14 @@ export function mergeSessions(sessions: SessionListItem[]): SessionListItem[] {
 }
 
 /**
- * List all CLI sessions for a project path.
+ * List CLI sessions for a project path, optionally restricted to files modified
+ * within `options.maxAgeMs` milliseconds.
  */
-export async function listSessions(projectPath: string, projectId: string): Promise<SessionListItem[]> {
+export async function listSessions(
+  projectPath: string,
+  projectId: string,
+  options?: { maxAgeMs?: number },
+): Promise<SessionListItem[]> {
   const dir = getSessionDir(projectPath);
   if (!existsSync(dir)) return [];
 
@@ -445,25 +450,44 @@ export async function listSessions(projectPath: string, projectId: string): Prom
   // Batch lookup for linked tasks
   const linkedTasks = getLinkedTaskSummaries(projectId);
   const now = Date.now();
+  const cutoffMs = options?.maxAgeMs !== undefined && options.maxAgeMs > 0
+    ? now - options.maxAgeMs
+    : undefined;
 
-  const results: SessionListItem[] = [];
-
-  // Process in parallel with concurrency limit
-  const CONCURRENCY = 20;
-  for (let i = 0; i < files.length; i += CONCURRENCY) {
-    const batch = files.slice(i, i + CONCURRENCY);
+  // Phase 1: stat files first and drop sessions outside the requested window
+  const STAT_CONCURRENCY = 50;
+  const matchedFiles: Array<{ filePath: string; sessionId: string; mtime: Date; size: number }> = [];
+  for (let i = 0; i < files.length; i += STAT_CONCURRENCY) {
+    const batch = files.slice(i, i + STAT_CONCURRENCY);
     const items = await Promise.all(
       batch.map(async (file) => {
         const sessionId = file.replace('.jsonl', '');
         if (!UUID_REGEX.test(sessionId)) return null;
-
         const filePath = join(dir, file);
         try {
-          const [fileStat, meta] = await Promise.all([
-            stat(filePath),
-            getFirstUserPrompt(filePath),
-          ]);
+          const fileStat = await stat(filePath);
+          if (cutoffMs !== undefined && fileStat.mtime.getTime() < cutoffMs) return null;
+          return { filePath, sessionId, mtime: fileStat.mtime, size: fileStat.size };
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of items) {
+      if (item) matchedFiles.push(item);
+    }
+  }
 
+  const results: SessionListItem[] = [];
+
+  // Phase 2: read first user prompt only for files within the window
+  const CONCURRENCY = 20;
+  for (let i = 0; i < matchedFiles.length; i += CONCURRENCY) {
+    const batch = matchedFiles.slice(i, i + CONCURRENCY);
+    const items = await Promise.all(
+      batch.map(async ({ filePath, sessionId, mtime, size }) => {
+        try {
+          const meta = await getFirstUserPrompt(filePath);
           if (!meta) return null;
 
           const runner = inferClaudeRunner(meta.model);
@@ -474,11 +498,11 @@ export async function listSessions(projectPath: string, projectId: string): Prom
             model: normalizeSessionModel(runner, meta.model),
             title: buildSessionTitle(meta.prompt, linkedTask?.summary || linkedTask?.prompt),
             firstPrompt: meta.prompt,
-            lastModified: fileStat.mtime.toISOString(),
-            fileSize: fileStat.size,
+            lastModified: mtime.toISOString(),
+            fileSize: size,
             gitBranch: meta.gitBranch,
             linkedTaskId: linkedTask?.taskId,
-            isActive: now - fileStat.mtime.getTime() <= ACTIVE_THRESHOLD_MS,
+            isActive: now - mtime.getTime() <= ACTIVE_THRESHOLD_MS,
           };
         } catch {
           return null;
@@ -750,14 +774,40 @@ export async function getSessionDetail(
   };
 }
 
+export const DEFAULT_SESSION_HISTORY_HOURS = 24;
+
 /**
- * Search all sessions for a query matching any user message.
+ * Parse a `sinceHours` query parameter into a millisecond cutoff window.
+ * - Omitted/blank: uses `defaultHours` (if provided), otherwise no limit.
+ * - `'all'` or `'0'`: returns `undefined` (all history).
+ * - Positive finite number: returns `Math.round(hours * 3_600_000)`.
+ */
+export function parseSessionMaxAgeMs(
+  rawSinceHours: unknown,
+  defaultHours?: number,
+): number | undefined {
+  const raw = Array.isArray(rawSinceHours) ? rawSinceHours[0] : rawSinceHours;
+  if (raw === undefined || raw === null || raw === '') {
+    return defaultHours && defaultHours > 0 ? defaultHours * 3_600_000 : undefined;
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === 'all' || normalized === '0') return undefined;
+  const hours = Number(normalized);
+  if (Number.isFinite(hours) && hours > 0) {
+    return Math.round(hours * 3_600_000);
+  }
+  return defaultHours && defaultHours > 0 ? defaultHours * 3_600_000 : undefined;
+}
+
+/**
+ * Search sessions for a query matching any user message.
  * Returns sessions with ALL matched messages, context, and entry IDs for scroll-to.
  */
 export async function searchSessions(
   projectPath: string,
   projectId: string,
   query: string,
+  options?: { maxAgeMs?: number },
 ): Promise<SessionSearchResult[]> {
   const dir = getSessionDir(projectPath);
   if (!existsSync(dir)) return [];
@@ -772,6 +822,9 @@ export async function searchSessions(
 
   const linkedTasks = getLinkedTaskSummaries(projectId);
   const q = query.toLowerCase();
+  const cutoffMs = options?.maxAgeMs !== undefined && options.maxAgeMs > 0
+    ? Date.now() - options.maxAgeMs
+    : undefined;
   const results: SessionSearchResult[] = [];
 
   const CONCURRENCY = 10;
@@ -784,10 +837,9 @@ export async function searchSessions(
 
         const filePath = join(dir, file);
         try {
-          const [fileStat, content] = await Promise.all([
-            stat(filePath),
-            readFile(filePath, 'utf-8'),
-          ]);
+          const fileStat = await stat(filePath);
+          if (cutoffMs !== undefined && fileStat.mtime.getTime() < cutoffMs) return null;
+          const content = await readFile(filePath, 'utf-8');
 
           const { entries } = parseSessionFile(content, '');
 

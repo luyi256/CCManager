@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { getSessionDetail, listSessions, searchSessions } from '../src/sessions.js';
+import {
+  clearSessionMetadataCache,
+  getSessionDetail,
+  getSessionDetailWithMeta,
+  listSessions,
+  searchSessions,
+} from '../src/sessions.js';
 
 async function writeJsonl(filePath: string, records: unknown[]): Promise<void> {
   await mkdir(join(filePath, '..'), { recursive: true });
@@ -253,5 +259,153 @@ describe('multi-runner session browsing', () => {
       detail?.filter((entry) => entry.type === 'user_message').map((entry) => entry.content),
       ['Parent prompt'],
     );
+  });
+
+  it('filters listed and searched sessions by maxAgeMs before reading old files', async () => {
+    clearSessionMetadataCache();
+    const homeDir = await mkdtemp(join(tmpdir(), 'ccm-session-age-'));
+    const projectPath = '/workspace/age-project';
+    const projectHash = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+    const now = Date.now();
+    const hourMs = 3_600_000;
+
+    const recentFile = join(homeDir, '.claude', 'projects', projectHash, 'aaaaaaaa-1111-4111-8111-111111111111.jsonl');
+    const fourDayFile = join(homeDir, '.codex', 'sessions', '2026', '11', '28', 'rollout-2026-11-28-bbbbbbbb-2222-4222-8222-222222222222.jsonl');
+    const tenDayFile = join(homeDir, '.claude', 'projects', projectHash, 'cccccccc-3333-4333-8333-333333333333.jsonl');
+
+    await writeJsonl(recentFile, [{
+      type: 'user',
+      sessionId: 'aaaaaaaa-1111-4111-8111-111111111111',
+      timestamp: new Date(now - 2 * hourMs).toISOString(),
+      cwd: projectPath,
+      message: { content: 'Recent needle prompt' },
+    }]);
+    await writeJsonl(fourDayFile, [
+      {
+        type: 'session_meta',
+        timestamp: new Date(now - 96 * hourMs).toISOString(),
+        payload: { id: 'bbbbbbbb-2222-4222-8222-222222222222', cwd: projectPath },
+      },
+      { type: 'turn_context', timestamp: new Date(now - 96 * hourMs).toISOString(), payload: { model: 'gpt-6-test' } },
+      { type: 'event_msg', timestamp: new Date(now - 96 * hourMs).toISOString(), payload: { type: 'user_message', message: 'Four-day needle prompt' } },
+    ]);
+    await writeJsonl(tenDayFile, [{
+      type: 'user',
+      sessionId: 'cccccccc-3333-4333-8333-333333333333',
+      timestamp: new Date(now - 240 * hourMs).toISOString(),
+      cwd: projectPath,
+      message: { content: 'Ten-day needle prompt' },
+    }]);
+
+    await utimes(recentFile, new Date(now - 2 * hourMs), new Date(now - 2 * hourMs));
+    await utimes(fourDayFile, new Date(now - 96 * hourMs), new Date(now - 96 * hourMs));
+    await utimes(tenDayFile, new Date(now - 240 * hourMs), new Date(now - 240 * hourMs));
+
+    const last24h = await listSessions(projectPath, { homeDir, maxAgeMs: 24 * hourMs });
+    assert.deepEqual(last24h.map((s) => s.sessionId), ['aaaaaaaa-1111-4111-8111-111111111111']);
+
+    const last5d = await listSessions(projectPath, { homeDir, maxAgeMs: 120 * hourMs });
+    assert.deepEqual(
+      last5d.map((s) => s.sessionId),
+      ['aaaaaaaa-1111-4111-8111-111111111111', 'bbbbbbbb-2222-4222-8222-222222222222'],
+    );
+
+    const all = await listSessions(projectPath, { homeDir });
+    assert.equal(all.length, 3);
+
+    const search24h = await searchSessions(projectPath, 'needle', { homeDir, maxAgeMs: 24 * hourMs });
+    assert.deepEqual(search24h.map((s) => s.sessionId), ['aaaaaaaa-1111-4111-8111-111111111111']);
+
+    const searchAll = await searchSessions(projectPath, 'needle', { homeDir });
+    assert.equal(searchAll.length, 3);
+
+    const detailWithMeta = await getSessionDetailWithMeta(
+      projectPath,
+      'codex',
+      'bbbbbbbb-2222-4222-8222-222222222222',
+      undefined,
+      { homeDir },
+    );
+    assert.equal(detailWithMeta?.model, 'gpt-6-test');
+    assert.equal(detailWithMeta?.entries[0]?.content, 'Four-day needle prompt');
+  });
+
+  it('uses Codex state_5.sqlite index when present and skips subagents and missing rollouts', async () => {
+    clearSessionMetadataCache();
+    let DatabaseSync: (new (path: string) => { exec: (sql: string) => void; close: () => void }) | null = null;
+    try {
+      const mod = await import('node:sqlite' as string);
+      DatabaseSync = mod.DatabaseSync;
+    } catch {
+      return;
+    }
+    if (!DatabaseSync) return;
+
+    const homeDir = await mkdtemp(join(tmpdir(), 'ccm-session-sqlite-'));
+    const projectPath = '/workspace/sqlite-project';
+    const now = Date.now();
+    const hourMs = 3_600_000;
+
+    const liveId = '01a20000-0000-7000-8000-000000000001';
+    const oldId = '01a20000-0000-7000-8000-000000000002';
+    const subId = '01a20000-0000-7000-8000-000000000003';
+    const missingId = '01a20000-0000-7000-8000-000000000004';
+    const livePath = join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${liveId}.jsonl`);
+    const oldPath = join(homeDir, '.codex', 'sessions', '2026', '11', '25', `rollout-${oldId}.jsonl`);
+    const subPath = join(homeDir, '.codex', 'sessions', '2026', '12', '02', `rollout-${subId}.jsonl`);
+
+    await writeJsonl(livePath, [
+      { type: 'session_meta', timestamp: new Date(now - hourMs).toISOString(), payload: { id: liveId, cwd: projectPath } },
+      { type: 'turn_context', timestamp: new Date(now - hourMs).toISOString(), payload: { model: 'gpt-6.2-sol' } },
+      { type: 'event_msg', timestamp: new Date(now - hourMs).toISOString(), payload: { type: 'user_message', message: 'Live SQLite prompt' } },
+    ]);
+    await writeJsonl(oldPath, [
+      { type: 'session_meta', timestamp: new Date(now - 120 * hourMs).toISOString(), payload: { id: oldId, cwd: projectPath } },
+      { type: 'event_msg', timestamp: new Date(now - 120 * hourMs).toISOString(), payload: { type: 'user_message', message: 'Old SQLite prompt' } },
+    ]);
+    await writeJsonl(subPath, [
+      { type: 'session_meta', timestamp: new Date(now - hourMs).toISOString(), payload: { id: subId, cwd: projectPath, thread_source: 'subagent' } },
+      { type: 'event_msg', timestamp: new Date(now - hourMs).toISOString(), payload: { type: 'user_message', message: 'Subagent prompt' } },
+    ]);
+    await utimes(livePath, new Date(now - hourMs), new Date(now - hourMs));
+    await utimes(oldPath, new Date(now - 120 * hourMs), new Date(now - 120 * hourMs));
+    await utimes(subPath, new Date(now - hourMs), new Date(now - hourMs));
+
+    const db = new DatabaseSync(join(homeDir, '.codex', 'state_5.sqlite'));
+    db.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        model TEXT,
+        title TEXT,
+        first_user_message TEXT,
+        preview TEXT,
+        git_branch TEXT,
+        source TEXT,
+        thread_source TEXT,
+        archived INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      INSERT INTO threads VALUES
+        ('${liveId}', '${livePath}', '${projectPath}', 'gpt-6.2-sol', 'Live SQLite title', 'Live SQLite prompt', '', 'main', 'vscode', 'user', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
+        ('${oldId}', '${oldPath}', '${projectPath}', 'gpt-6.2-sol', 'Old SQLite title', 'Old SQLite prompt', '', 'main', 'vscode', 'user', 0, ${Math.floor((now - 120 * hourMs) / 1000)}, ${now - 120 * hourMs}),
+        ('${subId}', '${subPath}', '${projectPath}', 'codex-auto-review', '', 'Subagent prompt', '', '', '{"subagent":{"other":"guardian"}}', 'subagent', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs}),
+        ('${missingId}', '${join(homeDir, '.codex', 'sessions', 'missing.jsonl')}', '${projectPath}', 'gpt-6.2-sol', 'Missing', 'Missing prompt', '', '', 'cli', 'user', 0, ${Math.floor((now - hourMs) / 1000)}, ${now - hourMs});
+    `);
+    db.close();
+
+    const last24h = await listSessions(projectPath, { homeDir, maxAgeMs: 24 * hourMs });
+    assert.deepEqual(last24h.map((s) => s.sessionId), [liveId]);
+    assert.equal(last24h[0].model, 'gpt-6.2-sol');
+    assert.equal(last24h[0].firstPrompt, 'Live SQLite prompt');
+
+    const all = await listSessions(projectPath, { homeDir });
+    assert.deepEqual(all.map((s) => s.sessionId), [liveId, oldId]);
+
+    const detail = await getSessionDetailWithMeta(projectPath, 'codex', liveId, undefined, { homeDir });
+    assert.equal(detail?.model, 'gpt-6.2-sol');
+    assert.equal(detail?.entries[0]?.content, 'Live SQLite prompt');
   });
 });

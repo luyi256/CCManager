@@ -45,6 +45,30 @@ export async function equivalentProjectPaths(projectPath: string): Promise<strin
   return Array.from(paths);
 }
 
+const REALPATH_CACHE_TTL_MS = 60_000;
+const REALPATH_CACHE_MAX_ENTRIES = 4_000;
+const realpathCache = new Map<string, { value: string | null; expiresAt: number }>();
+
+async function cachedRealpath(target: string): Promise<string | null> {
+  const now = Date.now();
+  const cached = realpathCache.get(target);
+  if (cached && cached.expiresAt > now) return cached.value;
+
+  let value: string | null = null;
+  try {
+    value = normalized(await realpath(target));
+  } catch {
+    value = null;
+  }
+
+  if (realpathCache.size >= REALPATH_CACHE_MAX_ENTRIES) {
+    const oldestKey = realpathCache.keys().next().value;
+    if (oldestKey !== undefined) realpathCache.delete(oldestKey);
+  }
+  realpathCache.set(target, { value, expiresAt: now + REALPATH_CACHE_TTL_MS });
+  return value;
+}
+
 export async function pathBelongsToProject(
   cwd: string | undefined,
   acceptedPaths: string[],
@@ -63,12 +87,9 @@ export async function pathBelongsToProject(
     )) return true;
   }
 
-  try {
-    const realCwd = normalized(await realpath(cwd));
-    return acceptedPaths.some((candidate) => isSameOrWorktreePath(realCwd, normalized(candidate)));
-  } catch {
-    return false;
-  }
+  const realCwd = await cachedRealpath(cwd);
+  if (!realCwd) return false;
+  return acceptedPaths.some((candidate) => isSameOrWorktreePath(realCwd, normalized(candidate)));
 }
 
 export function projectPathToStoreName(projectPath: string, trimHyphens = false): string {
